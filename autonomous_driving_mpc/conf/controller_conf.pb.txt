@@ -1,10 +1,10 @@
 ts: 0.01
 cf: 155494.663
 cr: 155494.663
-mass_fl: 520
-mass_fr: 520
-mass_rl: 520
-mass_rr: 520
+mass_fl: 643.5
+mass_fr: 643.5
+mass_rl: 643.5
+mass_rr: 643.5
 eps: 0.01
 matrix_q: 3.0
 matrix_q: 0.0

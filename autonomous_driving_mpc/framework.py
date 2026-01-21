@@ -1,7 +1,10 @@
+import os
+# 设置环境变量解决OpenMP冲突问题
+os.environ['KMP_DUPLICATE_LIB_OK'] = 'TRUE'
+
 import torch
 import torch.nn as nn
 import torch.optim as optim
-import pypose as pp
 import numpy as np
 import matplotlib.pyplot as plt
 from typing import Dict, List, Tuple, Optional, Any
@@ -15,6 +18,7 @@ matplotlib.use('Agg')
 # 导入自行车模型
 import sys
 sys.path.insert(0, r"C:\Users\huangjiangyu\Desktop\pypose\pypose")
+import pypose as pp
 import pypose.module.bicycle_model as bike_model
 BicycleModel = bike_model.BicycleModel
 LearnableBicycleModel = bike_model.LearnableBicycleModel
@@ -145,10 +149,10 @@ class ApolloConfigParser:
             ts=apollo_config.get('ts', 0.01),
             cf=apollo_config.get('cf', 155494.663),
             cr=apollo_config.get('cr', 155494.663),
-            mass_fl=apollo_config.get('mass_fl', 520),
-            mass_fr=apollo_config.get('mass_fr', 520),
-            mass_rl=apollo_config.get('mass_rl', 520),
-            mass_rr=apollo_config.get('mass_rr', 520),
+            mass_fl=apollo_config.get('mass_fl', 643.5),
+            mass_fr=apollo_config.get('mass_fr', 643.5),
+            mass_rl=apollo_config.get('mass_rl', 643.5),
+            mass_rr=apollo_config.get('mass_rr', 643.5),
             eps=apollo_config.get('eps', 0.01),
             cutoff_freq=apollo_config.get('cutoff_freq', 10),
             mean_filter_window_size=apollo_config.get('mean_filter_window_size', 10),
@@ -156,6 +160,10 @@ class ApolloConfigParser:
             standstill_acceleration=apollo_config.get('standstill_acceleration', -0.3),
             brake_minimum_action=apollo_config.get('brake_minimum_action', 0.0),
             throttle_minimum_action=apollo_config.get('throttle_minimum_action', 0.0),
+            max_steering=apollo_config.get('max_steering', 9.42),
+            steer_ratio=apollo_config.get('steer_ratio', 16.5),
+            max_acceleration=apollo_config.get('max_acceleration', 1.5),
+            max_deceleration=apollo_config.get('max_deceleration', -3.5),
             
             # 计算值
             mass=total_mass,
@@ -192,10 +200,10 @@ class MPCConfig:
     ts: float = 0.01              # 控制周期
     cf: float = 155494.663         # 前轮胎刚度
     cr: float = 155494.663         # 后轮胎刚度
-    mass_fl: float = 520           # 前左车轮质量
-    mass_fr: float = 520           # 前右车轮质量
-    mass_rl: float = 520           # 后左车轮质量
-    mass_rr: float = 520           # 后右车轮质量
+    mass_fl: float = 643.5           # 前左车轮质量
+    mass_fr: float = 643.5           # 前右车轮质量
+    mass_rl: float = 643.5           # 后左车轮质量
+    mass_rr: float = 643.5           # 后右车轮质量
     eps: float = 0.01              # 数值稳定性参数
     
     # 滤波器参数
@@ -209,15 +217,17 @@ class MPCConfig:
     throttle_minimum_action: float = 0.0    # 最小油门动作
     
     # 车辆物理参数（计算值）
-    wheelbase: float = 2.5
-    mass: float = 2080.0  # 默认为四个车轮质量之和
+    wheelbase: float = 2.948
+    mass: float = 2574.0  # 默认为四个车轮质量之和
     front_tire_stiffness: float = 155494.663
     rear_tire_stiffness: float = 155494.663
     center_of_mass_front: float = 1.2
     center_of_mass_rear: float = 1.3
     inertia: float = 2500.0
-    max_steering: float = 0.6
-    
+    max_steering: float = 9.42  # 最大转向角（弧度）
+    steer_ratio: float = 16.5  # 转向比
+    max_acceleration: float = 1.5  # 最大纵向加速度
+    max_deceleration: float = -3.5  # 最大纵向减速度
     # 增益调度（预留）
     lat_err_gain_scheduler: List[Dict[str, float]] = field(default_factory=list)
     heading_err_gain_scheduler: List[Dict[str, float]] = field(default_factory=list)
@@ -282,7 +292,7 @@ class AutonomousDrivingMPC(nn.Module):
         else:
             self.n_state = 5  # 自行车模型: [x, y, theta, velocity, steering]
         
-        self.n_ctrl = 2   # [acceleration, steering_rate]
+        self.n_ctrl = 2   # [acceleration, steering_angle]
         self.n_sc = self.n_state + self.n_ctrl
         self.n_batch = 1
 
@@ -465,8 +475,19 @@ class AutonomousDrivingMPC(nn.Module):
         # 只有当u_init不是None时才检查维度
         if u_init is not None and u_init.dim() == 2:
             u_init = u_init.unsqueeze(0)
-
-        x_pred, u_pred, cost = self.mpc(self.config.dt, x_init, u_init=u_init)
+        
+        # 准备硬约束参数
+        # 控制输入: [acceleration, steering_angle]
+        # 加速度是纵向加速度，使用合理的默认值
+        # 转向角是方向盘转角，使用max_steering作为约束
+        u_lower = torch.tensor([self.config.max_deceleration, -self.config.max_steering], 
+                              device=self.device)
+        u_upper = torch.tensor([self.config.max_acceleration, self.config.max_steering], 
+                              device=self.device)  # 使用3.0作为纵向加速度上限，转向角使用max_steering约束
+        
+        # 应用硬约束
+        x_pred, u_pred, cost = self.mpc(self.config.dt, x_init, u_init=u_init, 
+                                       u_lower=u_lower, u_upper=u_upper)
 
         return x_pred, u_pred, cost
 
@@ -777,7 +798,7 @@ def generate_synthetic_data(n_samples: int = 100,
                             model_type: str = 'bicycle',
                             use_error_state: bool = False) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     r'''
-    生成合成训练数据（用于演示）
+    生成合成训练数据（使用MPC仿真控车）
 
     Args:
         n_samples: 样本数量
@@ -842,35 +863,51 @@ def generate_synthetic_data(n_samples: int = 100,
         trajectory = [x.clone()]
         control_sequence = []
 
-        for t in range(T):
-            # 随机控制输入
-            acceleration = torch.randn(1).item() * 0.5
-            steering_rate = torch.randn(1).item() * 0.1
-            control = torch.tensor([acceleration, steering_rate])
-            control_sequence.append(control)
+        # 创建MPC控制器，使用初始MPC参数
+        mpc_config = MPCConfig()
+        mpc = AutonomousDrivingMPC(mpc_config, model_type=model_type)
 
-            # 简单的运动学更新
+        for t in range(T):
+            # 使用MPC生成控制输入，而不是随机生成
+            current_state = x.clone()
+            ref_state = ref_trajectory[t]
+            
+            # 直接使用当前绝对状态作为输入，让MPC内部处理误差计算
+            x_pred, u_pred, _ = mpc.forward(current_state)
+            control = u_pred[0, 0]
+            
+            # 提取控制输入
+            acceleration = control[0].item()
+            steering = control[1].item()
+            control_tensor = torch.tensor([acceleration, steering])
+            control_sequence.append(control_tensor)
+
+            # 使用车辆动力学模型更新状态
             theta = x[2].item()
             v = x[3].item()
-            steering = x[4].item()
 
             dx = v * torch.cos(torch.tensor(theta)).item()
             dy = v * torch.sin(torch.tensor(theta)).item()
-            dtheta = (v / 2.5) * torch.tan(torch.tensor(steering)).item()
+            dtheta = (v / mpc_config.wheelbase) * torch.tan(torch.tensor(steering)).item() / mpc_config.steer_ratio  # 考虑转向传动比
             dvelocity = acceleration
-            dsteering = steering_rate
             
+            # 直接使用输入的方向盘转角作为下一时刻的转向角
             if model_type == 'apollo':
                 # Apollo模型还需要横摆角速度
                 yaw_rate = dtheta  # 简化处理，横摆角速度等于航向角变化率
-                delta = torch.tensor([dx, dy, dtheta, dvelocity, dsteering, yaw_rate])
+                delta = torch.tensor([dx, dy, dtheta, dvelocity, 0.0, yaw_rate])  # 方向盘转角直接设置
+                x = x + delta * dt
+                x[4] = steering  # 直接设置方向盘转角
             else:
-                delta = torch.tensor([dx, dy, dtheta, dvelocity, dsteering])
+                delta = torch.tensor([dx, dy, dtheta, dvelocity, 0.0])  # 方向盘转角直接设置
+                x = x + delta * dt
+                x[4] = steering  # 直接设置方向盘转角
                 
-            x = x + delta * dt
             trajectory.append(x.clone())
 
+        # 堆叠轨迹和控制序列
         trajectory = torch.stack(trajectory)
+        control_sequence = torch.stack(control_sequence)
         
         if use_error_state:
             # 计算误差状态
@@ -887,7 +924,7 @@ def generate_synthetic_data(n_samples: int = 100,
                 longitudinal_error = current_state[0] - ref_state[0]
                 longitudinal_speed_error = current_state[3] - ref_state[3]
                 
-                # 计算误差变化率（简化处理）
+                # 计算误差变化率
                 if t == 0:
                     lateral_error_rate = 0.0
                     heading_error_rate = 0.0
@@ -913,7 +950,7 @@ def generate_synthetic_data(n_samples: int = 100,
         else:
             trajectories.append(trajectory)
             
-        controls.append(torch.stack(control_sequence))
+        controls.append(control_sequence)
         ref_trajectories.append(ref_trajectory)
 
     if use_error_state:
@@ -1004,9 +1041,9 @@ def visualize_controls(controls: torch.Tensor,
         axes[i][0].grid(True)
         axes[i][0].legend()
         
-        # 绘制转向率
-        axes[i][1].plot(time, ctrl[:, 1], 'r-', label='Steering Rate (rad/s)')
-        axes[i][1].set_ylabel('Steering Rate (rad/s)')
+        # 绘制转向角
+        axes[i][1].plot(time, ctrl[:, 1], 'r-', label='Steering Angle (rad)')
+        axes[i][1].set_ylabel('Steering Angle (rad)')
         axes[i][1].grid(True)
         axes[i][1].legend()
         
@@ -1111,7 +1148,7 @@ if __name__ == '__main__':
     os.makedirs(save_dir, exist_ok=True)
 
     # 配置文件路径
-    config_path = "conf/controller_conf.pb.txt"
+    config_path = "autonomous_driving_mpc/conf/controller_conf.pb.txt"
     
     # 解析Apollo配置文件
     print("\n1. 解析Apollo控制器配置文件...")
@@ -1145,9 +1182,31 @@ if __name__ == '__main__':
     print(f"   状态权重: {mpc_config.state_weights}")
     print(f"   控制权重: {mpc_config.control_weights}")
 
-    # 生成合成数据
-    print("\n2. 生成训练数据...")
-    trajectories, controls, ref_trajectories = generate_synthetic_data(n_samples=100, T=10, model_type=model_type, use_error_state=True)
+    # 加载生成的轨迹数据
+    print("\n2. 加载训练数据...")
+    data_path = "autonomous_driving_mpc/data/trajectory_data.pt"
+    if os.path.exists(data_path):
+        # 加载数据
+        data = torch.load(data_path)
+        trajectories = data['trajectories']
+        controls = data['controls']
+        ref_trajectories = data['ref_trajectories']
+        print(f"   成功加载轨迹数据!")
+    else:
+        # 如果数据不存在，生成新数据
+        print(f"   轨迹数据文件不存在: {data_path}")
+        print("   正在生成新的训练数据...")
+        trajectories, controls, ref_trajectories = generate_synthetic_data(n_samples=100, T=10, model_type=model_type, use_error_state=True)
+        
+        # 保存生成的数据
+        os.makedirs("autonomous_driving_mpc/data", exist_ok=True)
+        torch.save({
+            'trajectories': trajectories,
+            'controls': controls,
+            'ref_trajectories': ref_trajectories
+        }, data_path)
+        print(f"   新数据已生成并保存到: {data_path}")
+    
     print(f"   轨迹数据形状: {trajectories.shape}")
     print(f"   控制数据形状: {controls.shape}")
     print(f"   参考轨迹形状: {ref_trajectories.shape}")
@@ -1225,7 +1284,7 @@ if __name__ == '__main__':
     control_weights = params['control_weights'].detach().cpu().numpy()
     axes[1].bar(range(len(control_weights)), control_weights)
     axes[1].set_xticks(range(len(control_weights)))
-    axes[1].set_xticklabels(['acceleration', 'steering_rate'])
+    axes[1].set_xticklabels(['acceleration', 'steering_angle'])
     axes[1].set_ylabel('Control Weights')
     axes[1].set_title('Learned MPC Control Weights')
     axes[1].grid(True)
@@ -1255,7 +1314,7 @@ if __name__ == '__main__':
         axes[0].legend()
         
         for i in range(control_weights_history.shape[1]):
-            axes[1].plot(control_weights_history[:, i], label=['acceleration', 'steering_rate'][i])
+            axes[1].plot(control_weights_history[:, i], label=['acceleration', 'steering_angle'][i])
         axes[1].set_ylabel('Control Weights')
         axes[1].set_xlabel('Epoch')
         axes[1].set_title('Control Weights Learning Curve')
