@@ -5,9 +5,8 @@ import torch
 import matplotlib.pyplot as plt
 
 # 加载保存的轨迹数据
-data_path = "/autonomous_driving_mpc/data/trajectory_data.pt"
+data_path = "autonomous_driving_mpc/trajec/trajectory_data2sin.pt"
 print(f"Loading trajectory data from: {data_path}")
-
 data = torch.load(data_path)
 print(f"Data keys: {data.keys()}")
 

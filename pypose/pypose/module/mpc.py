@@ -236,4 +236,4 @@ class MPC(nn.Module):
                 if best['cost'] == None or cost < best['cost']:
                     best = {'x': x, 'u': u, 'cost': cost}
 
-        return self.lqr(x_init, dt, u_traj=best['u'])
+        return self.lqr(x_init, dt, u_traj=best['u'], u_lower=u_lower, u_upper=u_upper, du=du)

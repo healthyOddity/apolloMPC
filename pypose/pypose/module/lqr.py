@@ -373,6 +373,14 @@ class LQR(nn.Module):
             delta_xt = xt - self.x_traj[...,t,:]
             delta_u[..., t, :] = bmv(Kt, delta_xt) + kt
             u[...,t,:] = ut = delta_u[..., t, :] + self.u_traj[...,t,:]
+            
+            # Apply hard constraints to control inputs
+            if u_lower is not None:
+                ut = torch.maximum(ut, u_lower)
+            if u_upper is not None:
+                ut = torch.minimum(ut, u_upper)
+            u[...,t,:] = ut
+            
             xut = torch.cat((xt, ut), dim=-1)
             x[...,t+1,:] = xt = self.system(xt, ut)[0]
             cost += 0.5 * bvmv(xut, self.Q[...,t,:,:], xut) + vecdot(xut, self.p[...,t,:])
