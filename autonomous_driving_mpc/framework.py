@@ -433,7 +433,7 @@ class AutonomousDrivingMPC(nn.Module):
     def forward(self, x_init: torch.Tensor, 
                 ref_trajectory: Optional[torch.Tensor] = None, 
                 u_init: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        r'''MPC前向传播 - 优化内部优化循环，充分利用参考轨迹
+        r'''MPC前向传播 - 可微的MPC优化过程
 
         Args:
             x_init: 初始状态 [batch, n_state] 或 [n_state]
@@ -472,10 +472,7 @@ class AutonomousDrivingMPC(nn.Module):
             u_seq = 0.01 * torch.randn(batch_size, n_preview, n_controls, device=x_init.device)
             u_seq = u_seq.requires_grad_(True)
         
-        # 简化的MPC优化循环，确保权重参数能影响控制序列的选择
-        # 使用单次优化步骤，确保权重梯度能正确传播
-        
-        # 预测轨迹
+        # 预测轨迹 - 一次性计算，确保权重参数梯度正确传播
         x_pred = [x_init]
         for t in range(n_preview):
             u_t = u_seq[:, t, :]
@@ -520,17 +517,53 @@ class AutonomousDrivingMPC(nn.Module):
         # 对cost进行归一化，减少初始cost值的影响
         cost = cost / (n_preview + 1)
         
-        # 设置最终成本
-        final_cost = cost
+        # 应用控制约束 - 确保控制序列在合理范围内
+        with torch.no_grad():
+            u_seq_clamped = u_seq.clone()
+            u_seq_clamped[:, :, 0] = torch.clamp(u_seq_clamped[:, :, 0], 
+                                              self.config.max_deceleration, 
+                                              self.config.max_acceleration)
+            u_seq_clamped[:, :, 1] = torch.clamp(u_seq_clamped[:, :, 1], 
+                                              -self.config.max_steering, 
+                                              self.config.max_steering)
         
-        # 使用之前计算的轨迹和成本，避免重复计算
-        x_pred_final = x_pred
+        # 使用clamped的控制序列重新计算成本，确保梯度传播
+        x_pred_clamped = [x_init]
+        for t in range(n_preview):
+            u_t = u_seq_clamped[:, t, :]
+            next_state = self.system.state_transition(x_pred_clamped[t], u_t)
+            x_pred_clamped.append(next_state)
+        x_pred_clamped = torch.stack(x_pred_clamped, dim=1)
         
-        # 确保成本计算正确，梯度能传播到权重参数
-        # 这里不再重新计算成本，直接使用之前计算的cost
-        # 因为我们已经确保了cost的计算包含了权重参数的梯度
+        # 重新计算成本以确保梯度传播到权重参数
+        clamped_cost = torch.tensor(0.0, device=x_init.device)
+        if ref_trajectory is not None:
+            for t in range(n_preview + 1):
+                error_state = self.compute_error_state(x_pred_clamped[:, t, :], ref_trajectory[:, t, :])
+                error_state = error_state / (torch.std(error_state, dim=1, keepdim=True) + 1e-8)
+                state_cost = torch.sum(self.state_weights * (error_state ** 2), dim=1)
+                clamped_cost = clamped_cost + torch.mean(state_cost)
+        else:
+            for t in range(n_preview + 1):
+                error_state = self.compute_error_state(x_pred_clamped[:, t, :], x_init)
+                error_state = error_state / (torch.std(error_state, dim=1, keepdim=True) + 1e-8)
+                state_cost = torch.sum(self.state_weights * (error_state ** 2), dim=1)
+                clamped_cost = clamped_cost + torch.mean(state_cost)
         
-        return x_pred_final, u_seq, final_cost
+        accel_cost_clamped = self.control_weights[0] * torch.mean(u_seq_clamped[:, :, 0] ** 2)
+        steering_cost_clamped = self.control_weights[1] * torch.mean(u_seq_clamped[:, :, 1] ** 2)
+        clamped_cost = clamped_cost + accel_cost_clamped + steering_cost_clamped
+        
+        if n_preview > 1:
+            control_diff_clamped = u_seq_clamped[:, 1:, :] - u_seq_clamped[:, :-1, :]
+            accel_diff_cost_clamped = self.control_weights[0] * torch.mean(control_diff_clamped[:, :, 0] ** 2)
+            steer_diff_cost_clamped = self.control_weights[1] * torch.mean(control_diff_clamped[:, :, 1] ** 2)
+            control_diff_cost_clamped = accel_diff_cost_clamped + steer_diff_cost_clamped
+            clamped_cost = clamped_cost + 0.1 * control_diff_cost_clamped
+        
+        clamped_cost = clamped_cost / (n_preview + 1)
+        
+        return x_pred_clamped, u_seq_clamped, clamped_cost
     
     def _extend_ref_trajectory(self, ref_trajectory: torch.Tensor, target_length: int) -> torch.Tensor:
         r'''扩展参考轨迹到目标长度
@@ -614,7 +647,14 @@ class MPCParameterTuner:
         # 优化器：优化整个MPC控制器的参数（包括Q矩阵系数）
         self.optimizer = optim.Adam(
             mpc_controller.parameters(),
-            lr=config.learning_rate
+            lr=config.learning_rate,
+            weight_decay=0.001  # 添加权重衰减，防止过拟合
+        )
+        
+        # 学习率调度器：随着训练进行逐渐降低学习率
+        self.scheduler = optim.lr_scheduler.ExponentialLR(
+            self.optimizer,
+            gamma=0.95  # 每轮学习率乘以0.95
         )
 
         # 损失记录
@@ -666,7 +706,7 @@ class MPCParameterTuner:
 
                 # 3. 正则化损失（防止参数过大）
                 params = self.mpc.get_parameters()
-                param_loss = (params['wheelbase'] - 2.5)**2 + (params['friction'] - 0.9)**2
+                param_loss = 0.01 * (torch.mean(params['state_weights'] ** 2) + torch.mean(params['control_weights'] ** 2))
 
                 # 总损失
                 total_loss = traj_loss + 0.1 * ctrl_loss + 0.01 * param_loss
@@ -694,8 +734,8 @@ class MPCParameterTuner:
                 print(f"  Total Loss: {avg_losses['total']:.4f}")
                 print(f"  Traj Loss: {avg_losses['traj']:.4f}")
                 print(f"  Param Loss: {avg_losses['param']:.4f}")
-                print(f"  Wheelbase: {params['wheelbase'].item():.3f}")
-                print(f"  Friction: {params['friction'].item():.3f}")
+                print(f"  State Weights: {params['state_weights'].detach().cpu().numpy()}")
+                print(f"  Control Weights: {params['control_weights'].detach().cpu().numpy()}")
 
         return history
 
@@ -729,47 +769,50 @@ class MPCParameterTuner:
 
                 self.optimizer.zero_grad()
 
-                batch_loss = 0.0
-                for idx in batch_indices:
-                    # 单样本处理，避免MPC批次问题
-                    x_init = state_data[idx:idx+1, 0]
-                    
-                    # 获取参考轨迹
-                    if ref_trajectories is not None:
-                        ref_traj = ref_trajectories[idx:idx+1]
-                    else:
-                        ref_traj = None
+                # 批次处理 - 一次性处理整个批次
+                x_init_batch = state_data[batch_indices, 0]  # [batch, n_state]
+                
+                # 获取参考轨迹批次
+                if ref_trajectories is not None:
+                    ref_traj_batch = ref_trajectories[batch_indices]  # [batch, T+1, n_state]
+                else:
+                    ref_traj_batch = None
 
-                    # 使用MPC控制器预测轨迹 - 自定义实现，避免vmap错误
-                    x_pred, u_pred, cost = self.mpc.forward(x_init, ref_trajectory=ref_traj)
+                # 使用MPC控制器预测轨迹 - 批次处理
+                x_pred, u_pred, cost = self.mpc.forward(x_init_batch, ref_trajectory=ref_traj_batch)
 
-                    # 确保预测状态和参考轨迹的形状匹配
-                    if ref_traj is not None and x_pred.shape != ref_traj.shape:
-                        min_len = min(x_pred.shape[1], ref_traj.shape[1])
-                        x_pred = x_pred[:, :min_len]
-                        ref_traj_cropped = ref_traj[:, :min_len]
-                    else:
-                        ref_traj_cropped = ref_traj
-                    
-                    # 计算轨迹预测损失 - 使用参考轨迹作为优化目标
-                    if ref_traj_cropped is not None:
-                        traj_loss = torch.mean((x_pred - ref_traj_cropped)**2)
-                    else:
-                        traj_loss = torch.tensor(0.0, device=x_pred.device)
-                    
-                    # 总损失 - 同时使用MPC cost和轨迹预测损失
-                    batch_loss += cost + traj_loss
+                # 确保预测状态和参考轨迹的形状匹配
+                if ref_traj_batch is not None and x_pred.shape != ref_traj_batch.shape:
+                    min_len = min(x_pred.shape[1], ref_traj_batch.shape[1])
+                    x_pred = x_pred[:, :min_len]
+                    ref_traj_cropped = ref_traj_batch[:, :min_len]
+                else:
+                    ref_traj_cropped = ref_traj_batch
+                
+                # 计算轨迹预测损失 - 使用参考轨迹作为优化目标
+                if ref_traj_cropped is not None:
+                    traj_loss = torch.mean((x_pred - ref_traj_cropped)**2)
+                else:
+                    traj_loss = torch.tensor(0.0, device=x_pred.device)
+                
+                # 总损失 - 同时使用MPC cost和轨迹预测损失
+                batch_loss = cost + traj_loss
 
                 # 添加权重正则化项，防止权重过大
                 # L2正则化，惩罚过大的权重值
                 reg_loss = 0.01 * (torch.mean(self.mpc.state_weights ** 2) + torch.mean(self.mpc.control_weights ** 2))
                 batch_loss += reg_loss
 
-                # 计算平均批次损失
-                batch_loss = batch_loss / batch_size
-
                 # 反向传播
                 batch_loss.backward()
+                
+                # 梯度检查 - 确保权重参数有梯度
+                if (epoch + 1) % (self.config.print_freq * 2) == 0:
+                    print(f"\n梯度检查 (Epoch {epoch+1}):")
+                    print(f"  state_weights梯度: {self.mpc.state_weights.grad}")
+                    print(f"  control_weights梯度: {self.mpc.control_weights.grad}")
+                    print(f"  state_weights值: {self.mpc.state_weights.data}")
+                    print(f"  control_weights值: {self.mpc.control_weights.data}")
                 
                 # 梯度裁剪，防止梯度爆炸
                 torch.nn.utils.clip_grad_norm_(self.mpc.parameters(), max_norm=1.0)
@@ -783,6 +826,10 @@ class MPCParameterTuner:
             avg_loss = pred_loss / n_batches
             history['prediction_loss'].append(avg_loss)
 
+            # 学习率调度器步进
+            self.scheduler.step()
+            current_lr = self.optimizer.param_groups[0]['lr']
+
             # 保存MPC参数
             params = self.mpc.get_parameters()
             history['parameter_values'].append({
@@ -794,6 +841,7 @@ class MPCParameterTuner:
             if (epoch + 1) % self.config.print_freq == 0:
                 print(f"Epoch {epoch+1}/{self.config.epochs}")
                 print(f"  Prediction Loss: {avg_loss:.6f}")
+                print(f"  当前学习率: {current_lr:.6f}")
                 print(f"  状态权重: {params['state_weights'].detach().cpu().numpy()}")
                 print(f"  控制权重: {params['control_weights'].detach().cpu().numpy()}")
 
@@ -1088,9 +1136,9 @@ if __name__ == '__main__':
     # 转换为MPCConfig对象
     mpc_config = ApolloConfigParser.to_mpc_config(apollo_config)
     training_config = TrainingConfig(
-            learning_rate=1e-3,  # 提高学习率，让权重更新更加明显
-            epochs=100,  # 适当减少训练轮数
-            batch_size=4,  # 保持较小的批次大小
+            learning_rate=1e-2,  # 进一步提高学习率，让权重更新更加明显
+            epochs=150,  # 增加训练轮数
+            batch_size=8,  # 增加批次大小
             print_freq=20
         )
 
